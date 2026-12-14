@@ -1,4 +1,7 @@
+import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
@@ -9,7 +12,18 @@ from app.core.config import settings
 from app.models.db_models import LocalizedAnalysisCache
 from app.models.schemas import ExtractedProduct, ReviewInsights, TrustBreakdown
 
+try:
+    import joblib
+except ImportError:
+    joblib = None
+
 CACHE_TTL_HOURS = 72
+
+_ML_MODEL_PATH = (
+    Path(__file__).resolve().parents[3] / "ml" / "artifacts" / "turkish_sentiment_v1.joblib"
+)
+_CACHED_ML_MODEL = None
+_ML_LOAD_ATTEMPTED = False
 
 ASPECT_RULES = {
     "kargo": {
@@ -53,6 +67,34 @@ class _GeminiInsightsPayload(BaseModel):
     sentimentScore: int = Field(
         ge=0, le=100, description="Overall customer satisfaction score from 0 to 100."
     )
+
+
+def _predict_ml_sentiment_score(review_texts: list[str]) -> int | None:
+    global _CACHED_ML_MODEL, _ML_LOAD_ATTEMPTED
+    if joblib is None:
+        return None
+
+    if not _ML_LOAD_ATTEMPTED:
+        _ML_LOAD_ATTEMPTED = True
+        if _ML_MODEL_PATH.exists():
+            try:
+                _CACHED_ML_MODEL = joblib.load(_ML_MODEL_PATH)
+            except Exception as exc:
+                print(f"[ML Model Load Skipped] {exc}")
+
+    if _CACHED_ML_MODEL is None or not review_texts:
+        return None
+
+    try:
+        cleaned = [
+            re.sub(r"\s+", " ", t.replace("İ", "i").replace("I", "ı").lower()).strip()
+            for t in review_texts
+        ]
+        probs = _CACHED_ML_MODEL.predict_proba(cleaned)[:, 1]
+        avg_prob = float(sum(probs) / len(probs))
+        return max(5, min(98, int(round(avg_prob * 100))))
+    except Exception:
+        return None
 
 
 def _metadata_only_evaluation(
@@ -195,13 +237,27 @@ def _local_rule_fallback(
                 chronic.append(rule[con_key])
 
     fit_advice = None
-    if sum(1 for r in lower_reviews if "bir beden büyük" in r or "1 beden büyük" in r or "dar kalıp" in r) >= min_hits:
+    if (
+        sum(
+            1
+            for r in lower_reviews
+            if "bir beden büyük" in r or "1 beden büyük" in r or "dar kalıp" in r
+        )
+        >= min_hits
+    ):
         fit_advice = (
             "Reviewers recommend sizing up by 1 size."
             if is_en
             else "Yorumlarda 1 beden büyük alınması öneriliyor."
         )
-    elif sum(1 for r in lower_reviews if "bir beden küçük" in r or "1 beden küçük" in r or "bol kalıp" in r) >= min_hits:
+    elif (
+        sum(
+            1
+            for r in lower_reviews
+            if "bir beden küçük" in r or "1 beden küçük" in r or "bol kalıp" in r
+        )
+        >= min_hits
+    ):
         fit_advice = (
             "Reviewers recommend sizing down by 1 size."
             if is_en
@@ -214,13 +270,17 @@ def _local_rule_fallback(
             else "Kendi bedeninizi alabilirsiniz (tam kalıp)."
         )
 
-    total_signals = pos_hits + neg_hits
-    sentiment_score = (
-        int(round((pos_hits / total_signals) * 100))
-        if total_signals > 0
-        else breakdown.productScore
-    )
-    sentiment_score = max(15, min(95, sentiment_score))
+    ml_score = _predict_ml_sentiment_score(review_texts)
+    if ml_score is not None:
+        sentiment_score = ml_score
+    else:
+        total_signals = pos_hits + neg_hits
+        sentiment_score = (
+            int(round((pos_hits / total_signals) * 100))
+            if total_signals > 0
+            else breakdown.productScore
+        )
+        sentiment_score = max(15, min(95, sentiment_score))
 
     if is_en:
         tone = (
@@ -232,7 +292,10 @@ def _local_rule_fallback(
         )
         highlight = f" Key strength: {pros[0].lower()}." if pros else ""
         warning = f" Main concern: {cons[0].lower()}." if cons else ""
-        summary = f"Across {len(review_texts)} analyzed reviews, customer sentiment looks {tone}.{highlight}{warning}"
+        summary = (
+            f"Across {len(review_texts)} analyzed reviews, customer sentiment looks {tone}."
+            f"{highlight}{warning}"
+        )
     else:
         tone = (
             "ağırlıklı olarak olumlu"
@@ -243,7 +306,10 @@ def _local_rule_fallback(
         )
         highlight = f" Öne çıkan nokta: {pros[0].lower()}." if pros else ""
         warning = f" Dikkat çeken şikayet: {cons[0].lower()}." if cons else ""
-        summary = f"İncelenen {len(review_texts)} müşteri yorumu {tone} bir tablo çiziyor.{highlight}{warning}"
+        summary = (
+            f"İncelenen {len(review_texts)} müşteri yorumu {tone} bir tablo çiziyor."
+            f"{highlight}{warning}"
+        )
 
     return ReviewInsights(
         summary=summary,

@@ -1,0 +1,64 @@
+{
+  "dataset": "fthbrmnby/turkish_product_reviews",
+  "total_samples": 80000,
+  "train_size": 64000,
+  "test_size": 16000,
+  "selected_model": "TF-IDF (Word+Char) + LogisticRegression",
+  "beats_rule_baseline": true,
+  "benchmarks": [
+    {
+      "model": "Rule-Based Turkish Baseline",
+      "accuracy": 0.9323,
+      "macro_f1": 0.5838,
+      "negative_f1": 0.2029,
+      "positive_f1": 0.9646,
+      "confusion_matrix_0_1": [
+        [
+          138,
+          874
+        ],
+        [
+          210,
+          14778
+        ]
+      ],
+      "inference_ms_per_100_reviews": 0.77
+    },
+    {
+      "model": "TF-IDF (Word+Char) + LogisticRegression",
+      "accuracy": 0.9211,
+      "macro_f1": 0.742,
+      "negative_f1": 0.527,
+      "positive_f1": 0.957,
+      "confusion_matrix_0_1": [
+        [
+          703,
+          309
+        ],
+        [
+          953,
+          14035
+        ]
+      ],
+      "inference_ms_per_100_reviews": 21.39
+    },
+    {
+      "model": "TF-IDF (Word+Char) + Calibrated LinearSVC",
+      "accuracy": 0.9533,
+      "macro_f1": 0.7316,
+      "negative_f1": 0.4877,
+      "positive_f1": 0.9755,
+      "confusion_matrix_0_1": [
+        [
+          356,
+          656
+        ],
+        [
+          92,
+          14896
+        ]
+      ],
+      "inference_ms_per_100_reviews": 18.17
+    }
+  ]
+}
