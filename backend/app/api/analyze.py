@@ -1,10 +1,17 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, Header, Query
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.models.db_models import PriceSnapshot, Product, Review, UserProductHistory
+from app.models.db_models import (
+    AnalysisHistory,
+    ExtractorHealthLog,
+    PriceSnapshot,
+    Product,
+    Review,
+    UserProductHistory,
+)
 from app.models.schemas import (
     AnalysisResponse,
     ExtractedProduct,
@@ -59,6 +66,40 @@ def analyze_product(
 
     trust_result = evaluate_product_trust(product, db_stats)
     breakdown = trust_result["breakdown"]
+
+    # Log extractor field health to detect broken site selectors early
+    db.add(
+        ExtractorHealthLog(
+            platform=product.platform,
+            has_price=product.price is not None,
+            has_seller=bool(product.sellerName),
+            has_rating=product.rating is not None,
+            reviews_captured=len(product.reviews),
+            expected_review_count=product.reviewCount or 0,
+        )
+    )
+
+    # Record backtesting snapshot (at most once every 6 hours per product)
+    recent_history = db.execute(
+        select(AnalysisHistory)
+        .where(AnalysisHistory.product_id == product_id)
+        .order_by(AnalysisHistory.created_at.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+
+    now_utc = datetime.now(timezone.utc)
+    if recent_history is None or (now_utc - recent_history.created_at) >= timedelta(hours=6):
+        db.add(
+            AnalysisHistory(
+                product_id=product_id,
+                price=product.price,
+                trust_score=trust_result["trust_score"],
+                verdict=trust_result["verdict"],
+                sample_confidence=breakdown.sampleConfidence,
+                fake_discount_suspected=breakdown.fakeDiscountSuspected,
+            )
+        )
+    db.commit()
 
     stored_review_texts = db.execute(
         select(Review.text)
@@ -195,3 +236,36 @@ def remove_from_user_history(
     )
     db.commit()
     return {"deleted": result.rowcount > 0}
+
+@router.get("/health/extractors")
+def get_extractor_health(db: Session = Depends(get_db)) -> list[dict]:
+    logs = db.execute(
+        select(ExtractorHealthLog)
+        .order_by(ExtractorHealthLog.created_at.desc())
+        .limit(500)
+    ).scalars().all()
+
+    by_platform: dict[str, list[ExtractorHealthLog]] = {}
+    for log in logs:
+        by_platform.setdefault(log.platform, []).append(log)
+
+    summary = []
+    for platform, items in sorted(by_platform.items()):
+        total = len(items)
+        with_expected_reviews = [i for i in items if i.expected_review_count > 0]
+        review_ok = sum(1 for i in with_expected_reviews if i.reviews_captured > 0)
+        summary.append(
+            {
+                "platform": platform,
+                "totalExtractions": total,
+                "priceSuccessPct": round(sum(1 for i in items if i.has_price) / total * 100, 1),
+                "sellerSuccessPct": round(sum(1 for i in items if i.has_seller) / total * 100, 1),
+                "ratingSuccessPct": round(sum(1 for i in items if i.has_rating) / total * 100, 1),
+                "reviewCapturePct": (
+                    round(review_ok / len(with_expected_reviews) * 100, 1)
+                    if with_expected_reviews
+                    else None
+                ),
+            }
+        )
+    return summary

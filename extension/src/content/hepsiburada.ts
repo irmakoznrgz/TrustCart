@@ -1,9 +1,14 @@
+import { extractProductIdentifiers } from '../shared/identifiers';
 import type { ExtractedProduct, ReviewSample } from '../shared/types';
 
 function parsePrice(raw: unknown): number | null {
   if (typeof raw === 'number' && !Number.isNaN(raw)) return raw > 0 ? raw : null;
   if (typeof raw !== 'string') return null;
-  const cleaned = raw
+
+  const tlMatches = raw.match(/\d+(?:\.\d{3})*(?:,\d{1,2})?(?=\s*TL\b)/gi);
+  const target = tlMatches ? tlMatches[tlMatches.length - 1] : raw;
+
+  const cleaned = target
     .replace(/[^\d.,]/g, '')
     .replace(/\.(?=\d{3}(\D|$))/g, '')
     .replace(',', '.');
@@ -26,6 +31,104 @@ function decodeJsonString(raw: string): string {
   } catch {
     return raw;
   }
+}
+
+function isInsideIgnoredArea(el: Element): boolean {
+  return Boolean(
+    el.closest(
+      'a[href*="-p-"], [class*="recommendation"], [class*="carousel"], [class*="slider"], [class*="other-merchant"], [class*="installment"], [class*="taksit"]'
+    )
+  );
+}
+
+function isElementVisible(el: Element): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+    return false;
+  }
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+
+function isStrikethrough(el: Element): boolean {
+  if (el.tagName === 'DEL' || el.tagName === 'S') return true;
+  const style = window.getComputedStyle(el);
+  return style.textDecorationLine.includes('line-through');
+}
+
+function extractHepsiburadaCartPrice(): number | null {
+  const ignoredPromoTerms =
+    /premium|kazanc|indirim tutar|tasarruf|taksit|kupon|alt limit|2\.\s*ürün|3\.\s*ürün|kargo/i;
+
+  // 1. Scan near visible "Sepete özel fiyat" label (layout-resilient)
+  const labelCandidates = document.querySelectorAll('span, div, p, strong');
+  for (const el of labelCandidates) {
+    if (el.children.length > 2) continue;
+    if (isInsideIgnoredArea(el) || !isElementVisible(el)) continue;
+
+    const labelText = el.textContent?.replace(/\s+/g, ' ').trim() || '';
+    if (labelText.length > 35) continue;
+    if (!/sepete\s+özel\s+fiyat|sepet\s+fiyatı/i.test(labelText)) continue;
+
+    let container: HTMLElement | null = el.parentElement;
+    for (let depth = 0; depth < 4 && container && container !== document.body; depth++) {
+      if ((container.textContent || '').length > 180) break;
+
+      const priceNodes = container.querySelectorAll('span, div, p, strong, b');
+      for (const node of priceNodes) {
+        if (node === el || el.contains(node) || node.children.length > 1) continue;
+        if (!isElementVisible(node)) continue;
+        if (isStrikethrough(node) || (node.parentElement && isStrikethrough(node.parentElement))) {
+          continue;
+        }
+        if (node.closest('button')) continue;
+
+        const ownText = node.textContent?.replace(/\s+/g, ' ').trim() || '';
+        if (!/^\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?\s*TL$/i.test(ownText)) continue;
+
+        const parent = node.parentElement;
+        if (ignoredPromoTerms.test(ownText)) continue;
+        if (
+          parent &&
+          parent !== container &&
+          (parent.textContent || '').length < 60 &&
+          ignoredPromoTerms.test(parent.textContent || '')
+        ) {
+          continue;
+        }
+
+        const val = parsePrice(ownText);
+        if (val !== null) return val;
+      }
+
+      container = container.parentElement;
+    }
+  }
+
+  // 2. Fallback to explicit checkout/basket price attributes
+  const selectors = [
+    '[data-test-id="checkout-price"]',
+    '[data-test-id="price-checkout-price"]',
+    '[data-test-id="basket-price"]',
+    '[data-test-id="final-price"]',
+    '[class*="checkoutPrice"]',
+    '[class*="checkout-price"]',
+  ];
+
+  for (const selector of selectors) {
+    for (const node of document.querySelectorAll(selector)) {
+      if (isInsideIgnoredArea(node) || !isElementVisible(node)) continue;
+      if (isStrikethrough(node)) continue;
+      const text = node.textContent?.replace(/\s+/g, ' ').trim() || '';
+      if (ignoredPromoTerms.test(text)) continue;
+
+      const val = parsePrice(text);
+      if (val !== null) return val;
+    }
+  }
+
+  return null;
 }
 
 function readJsonLdProduct(): Record<string, any> | null {
@@ -58,7 +161,6 @@ function extractReviewsFromDoc(doc: Document): ReviewSample[] {
     reviews.push({ text: clean });
   };
 
-  // Current Hepsiburada Hermes ReviewCard span[style*="text-align"]
   const nodes = doc.querySelectorAll(
     '[class*="hermes-ReviewCard-module-"] span[style*="text-align"], [class*="hermes-ReviewCard"] span[itemprop="description"], [data-test-id="review-card-text"]'
   );
@@ -83,7 +185,6 @@ function extractReviewsFromHtml(html: string): ReviewSample[] {
     reviews.push({ text: clean });
   };
 
-  // 1. Embedded JSON review content in Hepsiburada SSR state
   const jsonRegex = /"review"\s*:\s*\{[^}]*"content"\s*:\s*"((?:[^"\\]|\\.)+)"/g;
   let match: RegExpExecArray | null;
   while ((match = jsonRegex.exec(html)) !== null) {
@@ -91,7 +192,6 @@ function extractReviewsFromHtml(html: string): ReviewSample[] {
     if (reviews.length >= 25) return reviews;
   }
 
-  // 2. Parsed DOM Hermes ReviewCard nodes
   const doc = new DOMParser().parseFromString(html, 'text/html');
   for (const r of extractReviewsFromDoc(doc)) {
     add(r.text);
@@ -135,7 +235,6 @@ async function collectHepsiburadaReviews(jsonLd: Record<string, any> | null): Pr
     }
   }
 
-  // Fetch same-origin "-yorumlari" page silently so user stays on product tab
   if (reviews.length < 3) {
     try {
       const cleanBase = window.location.href
@@ -159,22 +258,51 @@ export async function extractHepsiburadaProduct(): Promise<ExtractedProduct> {
   const jsonLd = readJsonLdProduct();
   const offer = Array.isArray(jsonLd?.offers) ? jsonLd.offers[0] : jsonLd?.offers;
 
-  const domPrice = parsePrice(
-    document.querySelector(
-      '[data-test-id="price-current-price"], [data-test-id="default-price"] span, #offering-price'
-    )?.textContent
-  );
-  const domOriginal = parsePrice(
-    document.querySelector(
-      '[data-test-id="prev-price"], [data-test-id="price-prev-price"], del'
-    )?.textContent
-  );
+  let domPrice: number | null = null;
+  for (const node of document.querySelectorAll(
+    '[data-test-id="price-current-price"], [data-test-id="default-price"] span, #offering-price'
+  )) {
+    if (isInsideIgnoredArea(node)) continue;
+    const val = parsePrice(node.textContent);
+    if (val !== null) {
+      domPrice = val;
+      break;
+    }
+  }
 
-  const price = domPrice ?? parsePrice(offer?.price) ?? parsePrice(offer?.lowPrice);
+  let domOriginal: number | null = null;
+  for (const node of document.querySelectorAll(
+    '[data-test-id="prev-price"], [data-test-id="price-prev-price"], del'
+  )) {
+    if (isInsideIgnoredArea(node)) continue;
+    const val = parsePrice(node.textContent);
+    if (val !== null) {
+      domOriginal = val;
+      break;
+    }
+  }
+
+  const regularPrice = domPrice ?? parsePrice(offer?.price) ?? parsePrice(offer?.lowPrice);
+  const cartPrice = extractHepsiburadaCartPrice();
+
+  let price = regularPrice;
+  let originalPrice = domOriginal && price && domOriginal > price ? domOriginal : null;
+
+  if (
+    cartPrice !== null &&
+    (regularPrice === null || (cartPrice < regularPrice && cartPrice >= regularPrice * 0.2))
+  ) {
+    price = cartPrice;
+    const candidateOriginal = Math.max(regularPrice ?? 0, domOriginal ?? 0);
+    originalPrice = candidateOriginal > cartPrice ? candidateOriginal : null;
+  }
+
   const title =
     document.querySelector('h1[data-test-id="title"], h1#product-name, h1')?.textContent?.trim() ||
     jsonLd?.name ||
     document.title.replace(/\s*-\s*Hepsiburada.*$/i, '').trim();
+
+  const identifiers = extractProductIdentifiers(jsonLd, title);
 
   const sellerName =
     document
@@ -207,8 +335,10 @@ export async function extractHepsiburadaProduct(): Promise<ExtractedProduct> {
     url: window.location.href,
     title,
     brand: typeof jsonLd?.brand === 'string' ? jsonLd.brand : jsonLd?.brand?.name,
+    gtin: identifiers.gtin,
+    sku: identifiers.sku,
     price,
-    originalPrice: domOriginal && price && domOriginal > price ? domOriginal : null,
+    originalPrice,
     priceBadge: badgeMatch ? badgeMatch[0] : null,
     currency: offer?.priceCurrency || 'TRY',
     sellerName,

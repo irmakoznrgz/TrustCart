@@ -1,12 +1,6 @@
 from datetime import datetime, timezone
 from sqlalchemy import (
-    DateTime,
-    Float,
-    ForeignKey,
-    Integer,
-    String,
-    Text,
-    UniqueConstraint,
+   Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
@@ -28,6 +22,8 @@ class Product(Base):
     url: Mapped[str] = mapped_column(Text)
     title: Mapped[str] = mapped_column(Text)
     brand: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    gtin: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    sku: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     image_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     latest_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     currency: Mapped[str] = mapped_column(String(16), default="TRY")
@@ -126,4 +122,39 @@ class LocalizedAnalysisCache(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+class AnalysisHistory(Base):
+    """Stores score/verdict snapshots to backtest BUY_NOW accuracy after 30 days."""
+
+    __tablename__ = "analysis_history"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    product_id: Mapped[int] = mapped_column(
+        ForeignKey("products.id", ondelete="CASCADE"), index=True
+    )
+    price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    trust_score: Mapped[int] = mapped_column(Integer)
+    verdict: Mapped[str] = mapped_column(String(16), index=True)
+    sample_confidence: Mapped[str] = mapped_column(String(16))
+    fake_discount_suspected: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, index=True
+    )
+
+
+class ExtractorHealthLog(Base):
+    """Tracks field extraction success per marketplace to catch broken DOM selectors."""
+
+    __tablename__ = "extractor_health_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    platform: Mapped[str] = mapped_column(String(32), index=True)
+    has_price: Mapped[bool] = mapped_column(Boolean)
+    has_seller: Mapped[bool] = mapped_column(Boolean)
+    has_rating: Mapped[bool] = mapped_column(Boolean)
+    reviews_captured: Mapped[int] = mapped_column(Integer, default=0)
+    expected_review_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, index=True
     )

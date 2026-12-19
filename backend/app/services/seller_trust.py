@@ -1,111 +1,194 @@
+import math
+
 from app.models.schemas import ExtractedProduct, TrustBreakdown
 
-# Empirical Bayes priors (5-star scale)
-PRIOR_MEAN_RATING = 3.85
-PRIOR_REVIEW_WEIGHT = 30
+PRIOR_RATING = 3.85
+PRIOR_WEIGHT = 30
 
 
-def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> int:
-    return int(round(max(low, min(high, value))))
+def _detect_price_spike_and_drop(prices: list[float]) -> bool:
+    """Detects pre-campaign inflation: price spikes >= 20% then drops back near baseline."""
+    if len(prices) < 3:
+        return False
+
+    current = prices[-1]
+    peak = max(prices[:-1])
+    peak_idx = prices[:-1].index(peak)
+    if peak_idx == 0:
+        return False
+
+    earlier_min = min(prices[:peak_idx])
+    if earlier_min <= 0:
+        return False
+
+    spiked = peak >= earlier_min * 1.20
+    dropped_back = current <= peak * 0.85 and current >= earlier_min * 0.92
+    return spiked and dropped_back
 
 
-def compute_bayesian_rating(rating: float | None, review_count: int | None) -> float:
-    if rating is None or rating <= 0:
-        return PRIOR_MEAN_RATING
-    v = max(0, review_count or 0)
-    adjusted = (v * rating + PRIOR_REVIEW_WEIGHT * PRIOR_MEAN_RATING) / (
-        v + PRIOR_REVIEW_WEIGHT
-    )
-    return round(adjusted, 2)
-
-
-def evaluate_product_trust(payload: ExtractedProduct, db_stats: dict) -> dict:
+def evaluate_product_trust(product: ExtractedProduct, db_stats: dict) -> dict:
+    is_en = product.lang == "en"
     signals: list[str] = []
-    review_count = payload.reviewCount or 0
 
-    # 1. Product Statistical Score (Empirical Bayes + Sample Size Confidence)
-    bayesian_rating = compute_bayesian_rating(payload.rating, review_count)
-    product_score = _clamp(((bayesian_rating - 1.0) / 4.0) * 100)
+    raw_rating = product.rating
+    review_count = product.reviewCount or 0
+
+    # 1. Empirical Bayes rating + approximate 95% confidence band
+    if raw_rating is not None and review_count > 0:
+        bayes_rating = (review_count * raw_rating + PRIOR_WEIGHT * PRIOR_RATING) / (
+            review_count + PRIOR_WEIGHT
+        )
+    else:
+        bayes_rating = PRIOR_RATING
+
+    se = 1.15 / math.sqrt(review_count + 4)
+    ci_low = max(1.0, round(bayes_rating - 1.96 * se, 2))
+    ci_high = min(5.0, round(bayes_rating + 1.96 * se, 2))
+    bayes_rating = round(bayes_rating, 2)
 
     if review_count >= 100:
-        sample_confidence = "HIGH"
-        signals.append(f"High statistical confidence ({review_count} reviews).")
+        confidence = "HIGH"
+        base_margin = 3
     elif review_count >= 25:
-        sample_confidence = "MEDIUM"
-        signals.append(f"Moderate sample size ({review_count} reviews).")
+        confidence = "MEDIUM"
+        base_margin = 7
     else:
-        sample_confidence = "LOW"
+        confidence = "LOW"
+        base_margin = 14
+
+    product_score = int(round((bayes_rating / 5.0) * 100))
+    if review_count == 0:
+        product_score = min(product_score, 60)
+
+    # 2. Seller reliability score
+    missing_seller_score = product.sellerScore is None
+    if product.sellerScore is not None:
+        seller_score = int(round((product.sellerScore / 10.0) * 100))
+    else:
+        seller_score = 65
         signals.append(
-            f"Low review count ({review_count}); Bayesian shrinkage applied to rating."
+            "Seller score unavailable; conservative baseline applied."
+            if is_en
+            else "Satıcı puanı okunamadı; ihtiyatlı taban puan uygulandı."
         )
 
-    # 2. Seller Reliability Score
-    if payload.sellerScore is not None:
-        seller_base = (payload.sellerScore / 10.0) * 100
-        signals.append(f"Seller score: {payload.sellerScore}/10.")
-    else:
-        seller_base = 65.0  # Conservative prior when seller rating is unavailable
-        signals.append("Seller score unavailable; conservative baseline used.")
+    if product.isOfficialSeller:
+        seller_score = min(100, seller_score + 10)
+        signals.append(
+            "Official / authorized seller verified."
+            if is_en
+            else "Yetkili / resmi satıcı doğrulandı."
+        )
 
-    if payload.isOfficialSeller:
-        seller_base += 10.0
-        signals.append("Verified official/authorized seller badge detected.")
+    # 3. Price fairness & fake-discount detection
+    price_score = 70
+    fake_discount_suspected = False
+    prices: list[float] = db_stats.get("prices") or []
+    snapshot_count = db_stats.get("snapshot_count", 0)
 
-    seller_score = _clamp(seller_base)
+    if product.priceBadge:
+        price_score += 15
+        signals.append(
+            f"Lowest-price badge detected ({product.priceBadge})."
+            if is_en
+            else f"Düşük fiyat rozeti tespit edildi ({product.priceBadge})."
+        )
 
-    # 3. Price Fairness & Discount Integrity Score
-    price_score = 70.0
-    if payload.priceBadge:
-        price_score += 15.0
-        signals.append(f"Platform badge detected: {payload.priceBadge}.")
+    if product.price and product.originalPrice and product.originalPrice > product.price:
+        disc_pct = ((product.originalPrice - product.price) / product.originalPrice) * 100
+        avg_price = db_stats.get("avg_price")
 
-    if payload.price and payload.originalPrice and payload.originalPrice > payload.price:
-        discount_pct = ((payload.originalPrice - payload.price) / payload.originalPrice) * 100
-        if discount_pct > 65:
-            price_score -= 12.0
+        if disc_pct > 65:
+            fake_discount_suspected = True
+            price_score -= 15
             signals.append(
-                f"Suspiciously steep stated discount ({discount_pct:.0f}%); possible anchor pricing."
+                f"Suspiciously high anchor discount ({disc_pct:.0f}%)."
+                if is_en
+                else f"Şüpheli derecede yüksek liste indirimi (%{disc_pct:.0f})."
             )
-        elif discount_pct >= 10:
-            price_score += 10.0
-            signals.append(f"Active discount of {discount_pct:.0f}% vs. listed original price.")
+        elif snapshot_count >= 3 and avg_price and product.originalPrice > avg_price * 1.35:
+            fake_discount_suspected = True
+            price_score -= 12
+            signals.append(
+                "Strikethrough price is significantly above tracked average."
+                if is_en
+                else "Üstü çizili fiyat, takip edilen ortalamanın belirgin şekilde üzerinde."
+            )
+        elif disc_pct >= 10:
+            price_score += 10
 
-    # Cross-check against our independent PostgreSQL price history when available
-    avg_price = db_stats.get("avg_price")
-    if payload.price and avg_price and db_stats.get("snapshot_count", 0) >= 2:
-        diff_pct = ((payload.price - avg_price) / avg_price) * 100
-        if diff_pct <= -5:
-            price_score += 15.0
-            signals.append(f"Price is {abs(diff_pct):.1f}% below our tracked average.")
+    if _detect_price_spike_and_drop(prices):
+        fake_discount_suspected = True
+        price_score -= 15
+        signals.append(
+            "Price spiked before dropping back (possible artificial discount)."
+            if is_en
+            else "Fiyat önce şişirilip sonra düşürülmüş görünüyor (yapay indirim şüphesi)."
+        )
+
+    if snapshot_count >= 2 and product.price and db_stats.get("avg_price"):
+        avg_price = db_stats["avg_price"]
+        diff_pct = ((product.price - avg_price) / avg_price) * 100
+        if diff_pct <= -5 and not fake_discount_suspected:
+            price_score += 15
         elif diff_pct >= 8:
-            price_score -= 20.0
-            signals.append(f"Price is {diff_pct:.1f}% above our tracked average (inflated).")
+            price_score -= 15
 
-    price_score_int = _clamp(price_score)
+    price_score = max(10, min(100, price_score))
 
-    # 4. Weighted Composite Trust Score
-    composite = _clamp(
-        0.45 * product_score + 0.30 * seller_score + 0.25 * price_score_int
+    # 4. Composite score & uncertainty margin
+    trust_score = int(
+        round(product_score * 0.45 + seller_score * 0.30 + price_score * 0.25)
     )
+    trust_score = max(0, min(100, trust_score))
 
-    if composite >= 75 and sample_confidence != "LOW":
+    trust_margin = base_margin
+    if missing_seller_score:
+        trust_margin += 4
+    if snapshot_count < 2:
+        trust_margin += 3
+    trust_margin = min(22, trust_margin)
+
+    # 5. Verdict & explicit low-data warning
+    low_data_warning = None
+    if review_count < 25:
+        low_data_warning = (
+            f"Limited review data ({review_count} ratings). Score carries a ±{trust_margin} uncertainty margin."
+            if is_en
+            else f"Sınırlı veri ({review_count} değerlendirme). Skor ±{trust_margin} puan belirsizlik payı içerir."
+        )
+    elif snapshot_count < 2:
+        low_data_warning = (
+            "First price observation — historical price trend is not yet available."
+            if is_en
+            else "İlk fiyat kaydı — geçmiş fiyat trendi henüz oluşmadı."
+        )
+
+    if fake_discount_suspected and trust_score >= 75:
+        verdict = "WAIT"
+    elif trust_score >= 75 and confidence != "LOW":
         verdict = "BUY_NOW"
-    elif composite >= 55:
+    elif trust_score >= 55:
         verdict = "WAIT"
     else:
         verdict = "RISKY"
 
     breakdown = TrustBreakdown(
-        bayesianRating=bayesian_rating,
+        bayesianRating=bayes_rating,
+        ratingCiLow=ci_low,
+        ratingCiHigh=ci_high,
+        trustMargin=trust_margin,
         productScore=product_score,
         sellerScore=seller_score,
-        priceScore=price_score_int,
-        sampleConfidence=sample_confidence,
+        priceScore=price_score,
+        sampleConfidence=confidence,
+        fakeDiscountSuspected=fake_discount_suspected,
+        lowDataWarning=low_data_warning,
         signals=signals,
     )
 
     return {
-        "trust_score": composite,
         "verdict": verdict,
+        "trust_score": trust_score,
         "breakdown": breakdown,
     }

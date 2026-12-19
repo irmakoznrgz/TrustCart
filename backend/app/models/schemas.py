@@ -22,6 +22,8 @@ class ExtractedProduct(BaseModel):
     priceBadge: Optional[str] = None
     currency: str = "TRY"
     sellerName: Optional[str] = None
+    gtin: Optional[str] = None
+    sku: Optional[str] = None
     sellerScore: Optional[float] = None
     isOfficialSeller: bool = False
     rating: Optional[float] = None
@@ -34,10 +36,15 @@ class ExtractedProduct(BaseModel):
 
 class TrustBreakdown(BaseModel):
     bayesianRating: float
+    ratingCiLow: float = 1.0
+    ratingCiHigh: float = 5.0
+    trustMargin: int = 10
     productScore: int
     sellerScore: int
     priceScore: int
     sampleConfidence: Literal["LOW", "MEDIUM", "HIGH"]
+    fakeDiscountSuspected: bool = False
+    lowDataWarning: Optional[str] = None
     signals: list[str] = Field(default_factory=list)
 
 

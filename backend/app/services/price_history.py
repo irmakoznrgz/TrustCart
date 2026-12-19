@@ -1,6 +1,7 @@
 import hashlib
 import re
 from datetime import datetime, timedelta, timezone
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -16,11 +17,11 @@ def extract_external_id(platform: str, url: str) -> str:
         if match:
             return match.group(1)
     elif platform == "hepsiburada":
-        match = re.search(r"-pm?-([A-Za-z0-9]+)", clean_url)
+        match = re.search(r"-p-([A-Za-z0-9]+)", clean_url)
         if match:
             return match.group(1)
     elif platform == "amazon":
-        match = re.search(r"/dp/([A-Z0-9]{10})", clean_url)
+        match = re.search(r"/(?:dp|gp/product)/([A-Za-z0-9]{10})", clean_url)
         if match:
             return match.group(1)
     elif platform == "n11":
@@ -31,28 +32,26 @@ def extract_external_id(platform: str, url: str) -> str:
     return hashlib.sha256(clean_url.encode("utf-8")).hexdigest()[:24]
 
 
-def _hash_review(text: str) -> str:
-    normalized = re.sub(r"\s+", " ", text.strip().lower())
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-
-
 def record_product_observation(db: Session, payload: ExtractedProduct) -> dict:
     external_id = extract_external_id(payload.platform, payload.url)
-    clean_url = payload.url.split("?")[0]
+    now = datetime.now(timezone.utc)
 
-    stmt = select(Product).where(
-        Product.platform == payload.platform,
-        Product.external_id == external_id,
-    )
-    product = db.execute(stmt).scalar_one_or_none()
+    product = db.execute(
+        select(Product).where(
+            Product.platform == payload.platform,
+            Product.external_id == external_id,
+        )
+    ).scalar_one_or_none()
 
     if product is None:
         product = Product(
             platform=payload.platform,
             external_id=external_id,
-            url=clean_url,
+            url=payload.url,
             title=payload.title,
             brand=payload.brand,
+            gtin=payload.gtin,
+            sku=payload.sku,
             image_url=payload.imageUrl,
             latest_price=payload.price,
             currency=payload.currency,
@@ -63,10 +62,14 @@ def record_product_observation(db: Session, payload: ExtractedProduct) -> dict:
         db.add(product)
         db.flush()
     else:
+        product.url = payload.url
         product.title = payload.title
-        product.url = clean_url
         if payload.brand:
             product.brand = payload.brand
+        if payload.gtin:
+            product.gtin = payload.gtin
+        if payload.sku:
+            product.sku = payload.sku
         if payload.imageUrl:
             product.image_url = payload.imageUrl
         if payload.price is not None:
@@ -77,9 +80,9 @@ def record_product_observation(db: Session, payload: ExtractedProduct) -> dict:
             product.latest_rating = payload.rating
         if payload.reviewCount is not None:
             product.latest_review_count = payload.reviewCount
+        product.updated_at = now
 
-    # Record price snapshot if first time, price changed, or > 60 minutes since last check
-    if payload.price is not None:
+    if payload.price is not None and payload.price > 0:
         last_snap = db.execute(
             select(PriceSnapshot)
             .where(PriceSnapshot.product_id == product.id)
@@ -87,24 +90,21 @@ def record_product_observation(db: Session, payload: ExtractedProduct) -> dict:
             .limit(1)
         ).scalar_one_or_none()
 
-        now = datetime.now(timezone.utc)
         should_insert = (
             last_snap is None
             or abs(last_snap.price - payload.price) > 0.01
             or (now - last_snap.recorded_at) >= timedelta(hours=1)
         )
-
         if should_insert:
             db.add(
                 PriceSnapshot(
                     product_id=product.id,
                     price=payload.price,
-                    currency=payload.currency,
                     seller_name=payload.sellerName,
+                    recorded_at=now,
                 )
             )
 
-    # Deduplicate and store incoming reviews
     existing_hashes = set(
         db.execute(
             select(Review.content_hash).where(Review.product_id == product.id)
@@ -113,26 +113,34 @@ def record_product_observation(db: Session, payload: ExtractedProduct) -> dict:
 
     new_reviews_added = 0
     for rev in payload.reviews:
-        content_hash = _hash_review(rev.text)
+        clean_text = rev.text.strip()
+        if not clean_text:
+            continue
+        content_hash = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()
         if content_hash in existing_hashes:
             continue
+
         existing_hashes.add(content_hash)
         db.add(
             Review(
                 product_id=product.id,
                 author=rev.author,
                 rating=rev.rating,
-                text=rev.text,
+                text=clean_text,
                 content_hash=content_hash,
-                review_date=rev.date,
             )
         )
         new_reviews_added += 1
 
     db.commit()
-    db.refresh(product)
 
-    return build_price_summary(db, product, new_reviews_added, len(existing_hashes), lang=payload.lang)
+    return build_price_summary(
+        db=db,
+        product=product,
+        new_reviews_added=new_reviews_added,
+        total_stored_reviews=len(existing_hashes),
+        lang=payload.lang,
+    )
 
 
 def build_price_summary(
@@ -155,6 +163,7 @@ def build_price_summary(
         return {
             "product_id": product.id,
             "snapshot_count": 0,
+            "prices": [],
             "new_reviews_added": new_reviews_added,
             "total_stored_reviews": total_stored_reviews,
             "price_status": (
@@ -201,6 +210,7 @@ def build_price_summary(
     return {
         "product_id": product.id,
         "snapshot_count": len(prices),
+        "prices": prices,
         "min_price": min_price,
         "max_price": max_price,
         "avg_price": round(avg_price, 2),

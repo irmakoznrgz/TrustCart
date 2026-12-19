@@ -1,3 +1,4 @@
+import { extractProductIdentifiers } from '../shared/identifiers';
 import type { ExtractedProduct, ReviewSample } from '../shared/types';
 
 function parsePrice(raw: unknown): number | null {
@@ -39,9 +40,9 @@ function readJsonLdProduct(): Record<string, any> | null {
 function isMetadataLine(text: string): boolean {
   if (text.length < 6) return true;
   if (/mağazasından satın alındı/i.test(text)) return true;
-  if (/^\d{2}[./]\d{2}[./]\d{4}$/.test(text)) return true; // 13.12.2026 or 01/10/2026
-  if (/\*{2,}/.test(text)) return true; // h*** p***
-  if (/^\d+$/.test(text)) return true; // thumbs-up counter
+  if (/^\d{2}[./]\d{2}[./]\d{4}$/.test(text)) return true;
+  if (/\*{2,}/.test(text)) return true;
+  if (/^\d+$/.test(text)) return true;
   if (/^(faydalı|şikayet et|devamını oku|daha fazla|tüm yorumları gör|satıcı cevabı)/i.test(text)) {
     return true;
   }
@@ -53,7 +54,6 @@ function extractReviewsByAnchor(doc: Document): ReviewSample[] {
   const reviews: ReviewSample[] = [];
   const processedCards = new Set<Element>();
 
-  // Locate every "mağazasından satın alındı" footer inside review cards
   const allEls = doc.querySelectorAll('p, div, span');
   const anchors: Element[] = [];
   for (const el of allEls) {
@@ -67,7 +67,6 @@ function extractReviewsByAnchor(doc: Document): ReviewSample[] {
   }
 
   for (const anchor of anchors) {
-    // Walk up until parent wraps multiple cards; the element just before is one review card
     let card: Element = anchor;
     for (let depth = 0; depth < 6; depth++) {
       const parent = card.parentElement;
@@ -80,7 +79,6 @@ function extractReviewsByAnchor(doc: Document): ReviewSample[] {
     if (processedCards.has(card)) continue;
     processedCards.add(card);
 
-    // Collect candidate text lines from leaf elements inside this single card
     const candidates: string[] = [];
     const textNodes = card.querySelectorAll('p, span, div');
     for (const node of textNodes) {
@@ -91,7 +89,6 @@ function extractReviewsByAnchor(doc: Document): ReviewSample[] {
       }
     }
 
-    // Pick the longest genuine comment text in the card
     candidates.sort((a, b) => b.length - a.length);
     const bestText = candidates[0];
     if (bestText && !seen.has(bestText)) {
@@ -115,7 +112,6 @@ function extractN11ReviewsFromDoc(doc: Document): ReviewSample[] {
     reviews.push({ text: clean, author, date });
   };
 
-  // 1. Dedicated N11 "-yorumlari" Vue card selector
   const cards = doc.querySelectorAll('.review-card, .card-wrapper.review-card');
   for (const card of cards) {
     const content = card.querySelector('.card-detail__contents')?.textContent || '';
@@ -124,7 +120,6 @@ function extractN11ReviewsFromDoc(doc: Document): ReviewSample[] {
     add(content, author, date);
   }
 
-  // 2. Class-independent structural extractor (works on product page carousel & modal)
   if (reviews.length < 25) {
     for (const r of extractReviewsByAnchor(doc)) {
       add(r.text, r.author, r.date);
@@ -137,7 +132,6 @@ function extractN11ReviewsFromDoc(doc: Document): ReviewSample[] {
 async function triggerLazyReviewsAndExtract(): Promise<ReviewSample[]> {
   const prevScrollY = window.scrollY;
 
-  // Try clicking "Ürün Değerlendirmeleri" tab or scrolling down to mount the carousel
   const tabCandidates = document.querySelectorAll<HTMLElement>('button, li, div, span, a');
   for (const el of tabCandidates) {
     if (el.children.length > 2) continue;
@@ -152,7 +146,6 @@ async function triggerLazyReviewsAndExtract(): Promise<ReviewSample[]> {
     }
   }
 
-  // Also nudge scroll position so IntersectionObserver mounts lazy review cards
   const targetY = Math.min(document.body.scrollHeight * 0.55, 1800);
   window.scrollTo(0, targetY);
 
@@ -181,12 +174,10 @@ async function collectN11Reviews(
     reviews.push({ text: clean, rating, author, date });
   };
 
-  // 1. Read immediately if already visible in DOM
   for (const r of extractN11ReviewsFromDoc(document)) {
     add(r.text, r.rating, r.author, r.date);
   }
 
-  // 2. JSON-LD fallback
   if (jsonLd?.review) {
     const list = Array.isArray(jsonLd.review) ? jsonLd.review : [jsonLd.review];
     for (const r of list) {
@@ -199,7 +190,6 @@ async function collectN11Reviews(
     }
   }
 
-  // 3. Trigger lazy-load scroll/tab if reviews exist on the product
   if (reviews.length < 3 && (expectedCount === null || expectedCount > 0)) {
     const lazyReviews = await triggerLazyReviewsAndExtract();
     for (const r of lazyReviews) {
@@ -234,6 +224,8 @@ export async function extractN11Product(): Promise<ExtractedProduct> {
     document.querySelector('h1.proName, h1')?.textContent?.replace(/\s+/g, ' ').trim() ||
     jsonLd?.name ||
     document.title.replace(/\s*-\s*n11.*$/i, '').trim();
+
+  const identifiers = extractProductIdentifiers(jsonLd, title);
 
   const domPrice = parsePrice(
     document.querySelector('.newPrice ins, .priceContainer ins, [itemprop="price"]')?.textContent
@@ -270,6 +262,8 @@ export async function extractN11Product(): Promise<ExtractedProduct> {
     url: window.location.href,
     title,
     brand: typeof jsonLd?.brand === 'string' ? jsonLd.brand : jsonLd?.brand?.name,
+    gtin: identifiers.gtin,
+    sku: identifiers.sku,
     price,
     originalPrice: domOriginal && price && domOriginal > price ? domOriginal : null,
     priceBadge: null,

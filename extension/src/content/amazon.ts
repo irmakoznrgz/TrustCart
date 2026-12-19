@@ -1,8 +1,13 @@
+import { extractProductIdentifiers } from '../shared/identifiers';
 import type { ExtractedProduct, ReviewSample } from '../shared/types';
 
 function parsePrice(raw: unknown): number | null {
   if (typeof raw !== 'string') return null;
-  const cleaned = raw
+
+  const tlMatches = raw.match(/\d+(?:\.\d{3})*(?:,\d{1,2})?(?=\s*TL\b)/gi);
+  const target = tlMatches ? tlMatches[tlMatches.length - 1] : raw;
+
+  const cleaned = target
     .replace(/[^\d.,]/g, '')
     .replace(/\.(?=\d{3}(\D|$))/g, '')
     .replace(',', '.');
@@ -16,6 +21,130 @@ function parseNumber(raw: unknown): number | null {
   if (!match) return null;
   const val = Number.parseFloat(match[0]);
   return Number.isNaN(val) ? null : val;
+}
+
+function isElementVisible(el: Element | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+    return false;
+  }
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+
+function isUnitPriceContext(el: Element): boolean {
+  const txt = (el.parentElement?.textContent || '').replace(/\s+/g, ' ').trim();
+  return txt.length < 90 && /\/\s*(?:100\s*)?(?:ml|l|lt|g|gr|kg|adet|parça)/i.test(txt);
+}
+
+function isIgnoredPriceArea(el: Element): boolean {
+  return Boolean(
+    el.closest(
+      '#sp_detail, [id*="sims-"], .a-carousel, .a-carousel-card, [data-hook="review"], [id*="coupon"], [id*="installment"], [id*="taksit"], [data-a-strike="true"], .basisPrice, .a-text-price'
+    )
+  );
+}
+
+function readAmazonPriceNode(el: Element): number | null {
+  // 1. Screen-reader text inside .a-offscreen (if populated)
+  const offscreen = el.classList.contains('a-offscreen') ? el : el.querySelector('.a-offscreen');
+  if (offscreen?.textContent?.trim()) {
+    const val = parsePrice(offscreen.textContent);
+    if (val !== null) return val;
+  }
+
+  // 2. Whole + fraction split DOM (handles empty .a-offscreen spans)
+  const wholeEl = el.querySelector('.a-price-whole');
+  if (wholeEl) {
+    const wholeDigits = (wholeEl.textContent || '').replace(/\D/g, '');
+    if (wholeDigits) {
+      const fracDigits = (el.querySelector('.a-price-fraction')?.textContent || '')
+        .replace(/\D/g, '')
+        .slice(0, 2);
+      const combined = fracDigits ? `${wholeDigits}.${fracDigits}` : wholeDigits;
+      const val = Number.parseFloat(combined);
+      if (!Number.isNaN(val) && val > 0) return val;
+    }
+    return null;
+  }
+
+  // 3. Direct plain text fallback for non-.a-price nodes
+  const text = el.textContent?.replace(/\s+/g, ' ').trim() || '';
+  if (text.length <= 30) {
+    return parsePrice(text);
+  }
+  return null;
+}
+
+function extractAmazonPrice(): number | null {
+  const selectors = [
+    '#corePriceDisplay_desktop_feature_div .priceToPay',
+    '#apex_desktop .priceToPay',
+    '#corePrice_desktop .priceToPay',
+    '#corePrice_feature_div .priceToPay',
+    '#desktop_qualifiedBuyBox .a-price',
+    '#buybox .a-price',
+    '#corePriceDisplay_desktop_feature_div .a-price',
+    '#corePrice_feature_div .a-price',
+    '#apex_offerDisplay_desktop .a-price',
+    '.apexPriceToPay',
+    '#priceblock_ourprice, #priceblock_dealprice, #price_inside_buybox',
+  ];
+
+  for (const selector of selectors) {
+    for (const node of document.querySelectorAll(selector)) {
+      if (isIgnoredPriceArea(node) || isUnitPriceContext(node)) continue;
+      if (node.matches('.a-text-price, [data-a-strike="true"]')) continue;
+      if (!isElementVisible(node)) continue;
+
+      const val = readAmazonPriceNode(node);
+      if (val !== null) return val;
+    }
+  }
+
+  // Final fallback: hidden buybox price input (always dot-decimal when populated)
+  for (const input of document.querySelectorAll<HTMLInputElement>(
+    '#twister-plus-price-data-price, #attach-base-product-price'
+  )) {
+    const val = Number.parseFloat((input.value || '').replace(',', '.'));
+    if (!Number.isNaN(val) && val > 0) return val;
+  }
+
+  return null;
+}
+
+function extractAmazonOriginalPrice(currentPrice: number | null): number | null {
+  const strikeSelectors = [
+    '#corePriceDisplay_desktop_feature_div .basisPrice .a-price',
+    '#corePrice_feature_div .basisPrice .a-price',
+    '#apex_desktop .basisPrice .a-price',
+    '#corePriceDisplay_desktop_feature_div [data-a-strike="true"]',
+  ];
+
+  for (const selector of strikeSelectors) {
+    for (const node of document.querySelectorAll(selector)) {
+      if (isUnitPriceContext(node)) continue;
+      const val = readAmazonPriceNode(node);
+      if (val !== null && (currentPrice === null || val > currentPrice)) {
+        return val;
+      }
+    }
+  }
+
+  // Text fallback for "Önceki Fiyat: 6.799,92TL"
+  const priceRoot = document.querySelector('#corePriceDisplay_desktop_feature_div, #apex_desktop');
+  const prevMatch = (priceRoot?.textContent || '').match(
+    /Önceki\s+Fiyat\s*:?\s*(\d+(?:\.\d{3})*(?:,\d{1,2})?\s*TL)/i
+  );
+  if (prevMatch?.[1]) {
+    const val = parsePrice(prevMatch[1]);
+    if (val !== null && (currentPrice === null || val > currentPrice)) {
+      return val;
+    }
+  }
+
+  return null;
 }
 
 function parseAmazonRating(raw: string | null | undefined): number | null {
@@ -54,7 +183,6 @@ function parseReviewsFromDoc(doc: Document): ReviewSample[] {
     });
   };
 
-  // 1. Current Amazon TR rich-content review blocks
   const richContainers = doc.querySelectorAll('[data-hook="reviewRichContentContainer"]');
   for (const container of richContainers) {
     const card = container.closest(
@@ -64,7 +192,6 @@ function parseReviewsFromDoc(doc: Document): ReviewSample[] {
     if (reviews.length >= 25) return reviews;
   }
 
-  // 2. Classic Amazon review cards fallback
   const cards = doc.querySelectorAll('[data-hook="review"], li[id^="customer_review-"], .review');
   for (const card of cards) {
     const bodyNode =
@@ -119,13 +246,34 @@ function extractAmazonSeller(): string | undefined {
     document.querySelector('#merchantInfoFeature_feature_div a#sellerProfileTriggerId')
       ?.textContent,
     document.querySelector('#sellerProfileTriggerId')?.textContent,
+    document.querySelector('#merchantInfoFeature_feature_div .offer-display-feature-text-message')
+      ?.textContent,
+    document.querySelector(
+      '[offer-display-feature-name="desktop-merchant-info"] .offer-display-feature-text-message'
+    )?.textContent,
+    document.querySelector(
+      '[data-csa-c-slot-id="odf-feature-text-desktop-merchant-info"] .offer-display-feature-text-message'
+    )?.textContent,
   ];
 
   for (const raw of candidates) {
     const text = raw?.replace(/\s+/g, ' ').trim();
     if (!text || text.length < 2) continue;
-    if (/daha fazla bilgi|satıcı hakkında|learn more/i.test(text)) continue;
+    if (/daha fazla bilgi|satıcı hakkında|learn more|şuradan gönderilir/i.test(text)) continue;
     return text;
+  }
+
+  // Fallback for new compact buybox lines ("Satıcı: Korayspor")
+  const buybox = document.querySelector('#desktop_qualifiedBuyBox, #buybox, #rightCol');
+  if (buybox) {
+    for (const el of buybox.querySelectorAll('div, span, p')) {
+      if (el.children.length > 2) continue;
+      const line = el.textContent?.replace(/\s+/g, ' ').trim() || '';
+      const match = line.match(/^Satıcı\s*:\s*([^:\n]{2,50})$/i);
+      if (match?.[1] && !/daha fazla bilgi|satıcı hakkında/i.test(match[1])) {
+        return match[1].trim();
+      }
+    }
   }
 
   const merchantText =
@@ -139,6 +287,8 @@ export async function extractAmazonProduct(): Promise<ExtractedProduct> {
     document.querySelector('#productTitle')?.textContent?.replace(/\s+/g, ' ').trim() ||
     document.title.replace(/\s*:\s*Amazon\.com\.tr.*$/i, '').trim();
 
+  const identifiers = extractProductIdentifiers(null, title);
+
   const brandRaw = document.querySelector('#bylineInfo')?.textContent?.trim() || '';
   const brand =
     brandRaw
@@ -146,19 +296,8 @@ export async function extractAmazonProduct(): Promise<ExtractedProduct> {
       .replace(/\s*(Mağazasını|Store'u)\s*ziyaret edin$/i, '')
       .trim() || undefined;
 
-  const price =
-    parsePrice(
-      document.querySelector(
-        '#corePriceDisplay_desktop_feature_div .priceToPay .a-offscreen, #corePrice_feature_div .a-offscreen, .apexPriceToPay .a-offscreen'
-      )?.textContent
-    ) ??
-    parsePrice(document.querySelector('#priceblock_ourprice, #priceblock_dealprice')?.textContent);
-
-  const originalPrice = parsePrice(
-    document.querySelector(
-      '#corePriceDisplay_desktop_feature_div .basisPrice .a-offscreen, .a-text-price .a-offscreen'
-    )?.textContent
-  );
+  const price = extractAmazonPrice();
+  const originalPrice = extractAmazonOriginalPrice(price);
 
   const sellerName = extractAmazonSeller();
   const isOfficialSeller = /amazon\.com\.tr/i.test(sellerName || '');
@@ -186,8 +325,10 @@ export async function extractAmazonProduct(): Promise<ExtractedProduct> {
     url: window.location.href,
     title,
     brand,
+    gtin: identifiers.gtin,
+    sku: identifiers.sku,
     price,
-    originalPrice: originalPrice && price && originalPrice > price ? originalPrice : null,
+    originalPrice,
     priceBadge: null,
     currency: 'TRY',
     sellerName,

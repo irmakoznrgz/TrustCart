@@ -21,6 +21,8 @@ export interface ExtractedProduct {
   sellerName?: string;
   sellerScore?: number | null;
   isOfficialSeller?: boolean;
+  gtin?: string | null;
+sku?: string | null;
   rating?: number | null;
   reviewCount?: number | null;
   imageUrl?: string;
@@ -31,10 +33,15 @@ export interface ExtractedProduct {
 
 export interface TrustBreakdown {
   bayesianRating: number;
+  ratingCiLow?: number;
+  ratingCiHigh?: number;
+  trustMargin?: number;
   productScore: number;
   sellerScore: number;
   priceScore: number;
   sampleConfidence: 'LOW' | 'MEDIUM' | 'HIGH';
+  fakeDiscountSuspected?: boolean;
+  lowDataWarning?: string | null;
   signals: string[];
 }
 
@@ -59,6 +66,7 @@ export interface MatchedAlternative {
   title: string;
   url: string;
   price: number | null;
+  matchReason?: 'GTIN' | 'MODEL_CODE' | 'TITLE';
   currency: string;
   sellerName?: string | null;
   rating?: number | null;

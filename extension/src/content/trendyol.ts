@@ -1,10 +1,14 @@
+import { extractProductIdentifiers } from '../shared/identifiers';
 import type { ExtractedProduct, ReviewSample } from '../shared/types';
 
 function parsePrice(raw: unknown): number | null {
   if (typeof raw === 'number' && !Number.isNaN(raw)) return raw > 0 ? raw : null;
   if (typeof raw !== 'string') return null;
 
-  const cleaned = raw
+  const tlMatches = raw.match(/\d+(?:\.\d{3})*(?:,\d{1,2})?(?=\s*TL\b)/gi);
+  const target = tlMatches ? tlMatches[tlMatches.length - 1] : raw;
+
+  const cleaned = target
     .replace(/[^\d.,]/g, '')
     .replace(/\.(?=\d{3}(\D|$))/g, '')
     .replace(',', '.');
@@ -33,7 +37,7 @@ function decodeJsonString(raw: string): string {
 
 function getCurrentProductId(): string | null {
   const match = window.location.pathname.match(/-p-(\d+)/);
-  return match ? match[1] : null;
+  return match?.[1] ?? null;
 }
 
 function findProductNode(node: unknown): Record<string, any> | null {
@@ -65,7 +69,6 @@ function readJsonLdProduct(): Record<string, any> | null {
       const product = findProductNode(parsed);
       if (!product) continue;
 
-      // Skip stale JSON-LD from SPA navigation if URL product ID doesn't match
       const jsonUrl = typeof product.url === 'string' ? product.url : '';
       if (currentId && jsonUrl && !jsonUrl.includes(`-p-${currentId}`)) {
         continue;
@@ -141,14 +144,69 @@ function scanStandalonePricesInRoot(root: ParentNode): {
   return { current, original };
 }
 
+function extractDomCartPrice(): number | null {
+  const ignoredPromoTerms = /2\.\s*ürün|3\.\s*ürün|kupon|alt limit|taksit|kargo/i;
+
+  // 1. Scan buy-box area for unconditional "Sepette 4.283,94 TL" text
+  const buyButton = Array.from(document.querySelectorAll('button')).find((btn) =>
+    /sepete ekle|şimdi al|tükeniyor/i.test(btn.textContent || '')
+  );
+  let root: HTMLElement | null = buyButton?.parentElement || null;
+  for (let i = 0; i < 7 && root && root.parentElement && root.parentElement !== document.body; i++) {
+    root = root.parentElement;
+  }
+
+  const searchRoot: ParentNode = root || document;
+  const nodes = searchRoot.querySelectorAll('div, span, p, strong');
+  for (const node of nodes) {
+    if (node.children.length > 3) continue;
+    if (isInsideIgnoredArea(node) || !isElementVisible(node)) continue;
+
+    const text = node.textContent?.replace(/\s+/g, ' ').trim() || '';
+    if (text.length > 45) continue;
+
+    const match = text.match(/sepette\s*:?\s*(\d+(?:\.\d{3})*(?:,\d{1,2})?\s*TL)/i);
+    if (!match?.[1]) continue;
+
+    if (ignoredPromoTerms.test(text)) continue;
+    const parentText = (node.parentElement?.textContent || '').replace(/\s+/g, ' ').trim();
+    if (parentText.length < 70 && ignoredPromoTerms.test(parentText)) continue;
+
+    const val = parsePrice(match[1]);
+    if (val !== null) return val;
+  }
+
+  // 2. Fallback to explicit Trendyol campaign/cart price selectors
+  const cartSelectors = [
+    '[data-testid="ty-plus-price"]',
+    '.ty-plus-price-discounted-price',
+    '[class*="ty-plus-price"]',
+    '[class*="campaign-price"]',
+    '[class*="basket-price"]',
+  ];
+
+  for (const selector of cartSelectors) {
+    for (const node of document.querySelectorAll(selector)) {
+      if (isInsideIgnoredArea(node) || !isElementVisible(node)) continue;
+      const text = node.textContent?.replace(/\s+/g, ' ').trim() || '';
+      if (ignoredPromoTerms.test(text)) continue;
+
+      const parentText = (node.parentElement?.textContent || '').replace(/\s+/g, ' ').trim();
+      if (parentText.length < 70 && ignoredPromoTerms.test(parentText)) continue;
+
+      const val = parsePrice(text);
+      if (val !== null) return val;
+    }
+  }
+
+  return null;
+}
+
 function extractDomPricing(): { price: number | null; originalPrice: number | null } {
-  // 1. Try explicit Trendyol current/original price selectors first
   const currentSelectors = [
     '[data-testid="price-current-price"]',
     '.prc-dsc',
-    '.ty-plus-price-discounted-price',
     '[class*="price-view"] [class*="discounted"]',
-    '[class*="campaign-price"]',
     '[class*="new-price"]',
   ];
   const originalSelectors = [
@@ -158,7 +216,7 @@ function extractDomPricing(): { price: number | null; originalPrice: number | nu
     '[class*="old-price"]',
   ];
 
-  let price: number | null = null;
+  let regularPrice: number | null = null;
   let originalPrice: number | null = null;
 
   for (const selector of currentSelectors) {
@@ -166,11 +224,11 @@ function extractDomPricing(): { price: number | null; originalPrice: number | nu
       if (isInsideIgnoredArea(node) || !isElementVisible(node)) continue;
       const val = parsePrice(node.textContent || '');
       if (val !== null) {
-        price = val;
+        regularPrice = val;
         break;
       }
     }
-    if (price !== null) break;
+    if (regularPrice !== null) break;
   }
 
   for (const selector of originalSelectors) {
@@ -185,38 +243,52 @@ function extractDomPricing(): { price: number | null; originalPrice: number | nu
     if (originalPrice !== null) break;
   }
 
-  if (price !== null) {
-    return {
-      price,
-      originalPrice: originalPrice && originalPrice > price ? originalPrice : null,
-    };
-  }
-
-  // 2. Layout-resilient buy-box scan (walks up from "Sepete Ekle" / "Şimdi Al" button)
-  const buyButton = Array.from(document.querySelectorAll('button')).find((btn) =>
-    /sepete ekle|şimdi al/i.test(btn.textContent || '')
-  );
-
-  let container: HTMLElement | null = buyButton?.parentElement || null;
-  for (let depth = 0; depth < 6 && container && container !== document.body; depth++) {
-    const found = scanStandalonePricesInRoot(container);
-    if (found.current.length > 0) {
-      const activePrice = Math.min(...found.current);
-      const origCandidate = found.original.find((v) => v > activePrice) ?? null;
-      return { price: activePrice, originalPrice: origCandidate };
+  if (regularPrice === null) {
+    const buyButton = Array.from(document.querySelectorAll('button')).find((btn) =>
+      /sepete ekle|şimdi al|tükeniyor/i.test(btn.textContent || '')
+    );
+    let container: HTMLElement | null = buyButton?.parentElement || null;
+    for (let depth = 0; depth < 6 && container && container !== document.body; depth++) {
+      const found = scanStandalonePricesInRoot(container);
+      if (found.current.length > 0) {
+        const activeRegular = Math.min(...found.current);
+        regularPrice = activeRegular;
+        originalPrice = found.original.find((v) => v > activeRegular) ?? originalPrice;
+        break;
+      }
+      container = container.parentElement;
     }
-    container = container.parentElement;
   }
 
-  // 3. Final fallback: scan upper visible viewport excluding recommendation cards
-  const fallback = scanStandalonePricesInRoot(document);
-  if (fallback.current.length > 0) {
-    const activePrice = fallback.current[0];
-    const origCandidate = fallback.original.find((v) => v > activePrice) ?? null;
-    return { price: activePrice, originalPrice: origCandidate };
+  if (regularPrice === null) {
+    const fallback = scanStandalonePricesInRoot(document);
+    if (fallback.current.length > 0) {
+      const activeRegular = fallback.current[0];
+      regularPrice = activeRegular;
+      originalPrice = fallback.original.find((v) => v > activeRegular) ?? originalPrice;
+    }
   }
 
-  return { price: null, originalPrice: null };
+  // Prefer unconditional "Sepette ... TL" cart price when present and lower than regular price
+  const cartPrice = extractDomCartPrice();
+  if (
+    cartPrice !== null &&
+    (regularPrice === null || (cartPrice < regularPrice && cartPrice >= regularPrice * 0.2))
+  ) {
+    const listPrice =
+      regularPrice && regularPrice > cartPrice
+        ? Math.max(regularPrice, originalPrice ?? 0)
+        : originalPrice && originalPrice > cartPrice
+          ? originalPrice
+          : null;
+    return { price: cartPrice, originalPrice: listPrice };
+  }
+
+  return {
+    price: regularPrice,
+    originalPrice:
+      originalPrice && regularPrice && originalPrice > regularPrice ? originalPrice : null,
+  };
 }
 
 interface EmbeddedStateData {
@@ -350,9 +422,38 @@ function extractDomPriceBadge(): string | null {
 }
 
 function extractDomSellerScore(): number | null {
-  const node = document.querySelector('[class*="sl-pn"], [class*="seller-score"]');
-  const val = parseNumber(node?.textContent);
-  return val !== null && val > 0 && val <= 10 ? val : null;
+  const directSelectors = [
+    '[data-testid="merchant-score"]',
+    '[class*="sl-pn"]',
+    '[class*="seller-score"]',
+    '[class*="merchant-score"]',
+  ];
+  for (const sel of directSelectors) {
+    const node = document.querySelector(sel);
+    if (node && isInsideIgnoredArea(node)) continue;
+    const val = parseNumber(node?.textContent);
+    if (val !== null && val > 0 && val <= 10) return val;
+  }
+
+  // Scan inside merchant link container for numeric score badge (e.g., 8.3)
+  const merchantLink = Array.from(document.querySelectorAll('a[href*="/magaza/"]')).find(
+    (el) => !isInsideIgnoredArea(el) && isElementVisible(el)
+  );
+  let box: HTMLElement | null = merchantLink?.parentElement || null;
+  for (let depth = 0; depth < 3 && box && box !== document.body; depth++) {
+    if ((box.textContent || '').length > 180) break;
+    for (const el of box.querySelectorAll('span, div')) {
+      if (el.children.length > 0) continue;
+      const txt = el.textContent?.trim() || '';
+      if (/^\d{1,2}[.,]\d$/.test(txt)) {
+        const val = parseNumber(txt);
+        if (val !== null && val > 0 && val <= 10) return val;
+      }
+    }
+    box = box.parentElement;
+  }
+
+  return null;
 }
 
 function detectDomOfficialSeller(): boolean {
@@ -462,7 +563,9 @@ export async function extractTrendyolProduct(): Promise<ExtractedProduct> {
   const domPricing = extractDomPricing();
   const offer = Array.isArray(jsonLd?.offers) ? jsonLd.offers[0] : jsonLd?.offers;
 
-  // Priority: 1) Visible DOM buy-box price, 2) Matching JSON-LD price, 3) Embedded script fallback
+  const resolvedTitle = extractDomTitle() || jsonLd?.name || 'Unknown Product';
+  const identifiers = extractProductIdentifiers(jsonLd, resolvedTitle);
+
   const price =
     domPricing.price ??
     parsePrice(offer?.price) ??
@@ -511,8 +614,10 @@ export async function extractTrendyolProduct(): Promise<ExtractedProduct> {
   return {
     platform: 'trendyol',
     url: window.location.href,
-    title: extractDomTitle() || jsonLd?.name || 'Unknown Product',
+    title: resolvedTitle,
     brand: typeof jsonLd?.brand === 'string' ? jsonLd.brand : jsonLd?.brand?.name,
+    gtin: identifiers.gtin,
+    sku: identifiers.sku,
     price,
     originalPrice: originalPrice && price && originalPrice > price ? originalPrice : null,
     priceBadge: extractDomPriceBadge(),

@@ -7,6 +7,7 @@ from app.models.db_models import Product
 STOP_WORDS = {
     "ve", "ile", "icin", "için", "kadin", "kadın", "erkek", "unisex",
     "siyah", "beyaz", "mavi", "kirmizi", "kırmızı", "gri", "kahverengi",
+    "lacivert", "yesil", "yeşil", "mor", "pembe", "bej", "haki",
     "yeni", "sezon", "ozel", "özel", "orijinal", "urun", "ürün", "adet",
 }
 
@@ -27,10 +28,11 @@ def _tokenize(text: str) -> set[str]:
     return tokens
 
 
-def _extract_model_codes(text: str) -> set[str]:
+def _extract_model_codes(text: str, explicit_sku: str | None = None) -> set[str]:
     codes = set()
-    for token in _normalize_text(text).split():
-        if len(token) < 4 or UNIT_PATTERN.match(token):
+    combined = f"{explicit_sku or ''} {text}"
+    for token in _normalize_text(combined).split():
+        if len(token) < 5 or UNIT_PATTERN.match(token):
             continue
         has_letter = any(c.isalpha() for c in token)
         has_digit = any(c.isdigit() for c in token)
@@ -46,42 +48,53 @@ def find_matching_alternatives(
         select(Product)
         .where(Product.id != current.id, Product.latest_price.is_not(None))
         .order_by(Product.updated_at.desc())
-        .limit(200)
+        .limit(300)
     ).scalars().all()
 
+    curr_gtin = (current.gtin or "").strip()
     curr_tokens = _tokenize(current.title)
-    curr_codes = _extract_model_codes(current.title)
+    curr_codes = _extract_model_codes(current.title, current.sku)
     curr_brand = _normalize_text(current.brand or "").strip()
 
-    matches: list[tuple[float, Product]] = []
+    matches: list[tuple[float, str, Product]] = []
 
     for cand in candidates:
+        cand_gtin = (cand.gtin or "").strip()
+        cand_brand = _normalize_text(cand.brand or "").strip()
+
+        # Tier 1: Exact GTIN / Barcode match (highest certainty)
+        if curr_gtin and cand_gtin and curr_gtin == cand_gtin:
+            matches.append((1.0, "GTIN", cand))
+            continue
+
+        # Reject if both brands are known and clearly different
+        if curr_brand and cand_brand and curr_brand != cand_brand:
+            continue
+
+        # Tier 2: Exact alphanumeric model code / SKU match
+        cand_codes = _extract_model_codes(cand.title, cand.sku)
+        shared_codes = curr_codes & cand_codes
+        if shared_codes:
+            sim = min(0.96, 0.88 + 0.04 * len(shared_codes))
+            matches.append((sim, "MODEL_CODE", cand))
+            continue
+
+        # Tier 3: Strict title token overlap (never show loose brand-only matches)
         cand_tokens = _tokenize(cand.title)
         if not curr_tokens or not cand_tokens:
             continue
 
-        cand_codes = _extract_model_codes(cand.title)
-        cand_brand = _normalize_text(cand.brand or "").strip()
-
-        # Skip clearly different brands if both are known
-        if curr_brand and cand_brand and curr_brand != cand_brand:
-            continue
-
-        shared_codes = curr_codes & cand_codes
+        shared_tokens = curr_tokens & cand_tokens
         union = curr_tokens | cand_tokens
-        jaccard = len(curr_tokens & cand_tokens) / len(union) if union else 0.0
+        jaccard = len(shared_tokens) / len(union) if union else 0.0
 
-        score = jaccard
-        if shared_codes:
-            score = max(score, 0.78 + min(0.2, 0.1 * len(shared_codes)))
+        if jaccard >= 0.62 and len(shared_tokens) >= 4:
+            matches.append((jaccard, "TITLE", cand))
 
-        if score >= 0.42:
-            matches.append((score, cand))
-
-    matches.sort(key=lambda item: (-item[0], item[1].latest_price or float("inf")))
+    matches.sort(key=lambda item: (-item[0], item[2].latest_price or float("inf")))
 
     results = []
-    for sim, prod in matches[:limit]:
+    for sim, reason, prod in matches[:limit]:
         price_diff = (
             round(prod.latest_price - current.latest_price, 2)
             if prod.latest_price is not None and current.latest_price is not None
@@ -100,6 +113,7 @@ def find_matching_alternatives(
                 "reviewCount": prod.latest_review_count,
                 "priceDiff": price_diff,
                 "similarity": round(sim, 2),
+                "matchReason": reason,
             }
         )
 

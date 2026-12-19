@@ -86,9 +86,17 @@ def _predict_ml_sentiment_score(review_texts: list[str]) -> int | None:
         return None
 
     try:
+        latin_reviews = [
+            t
+            for t in review_texts
+            if len(re.findall(r"[a-zA-ZçğıöşüÇĞİÖŞÜ]", t)) >= max(5, len(t) * 0.4)
+        ]
+        if not latin_reviews:
+            return None
+
         cleaned = [
             re.sub(r"\s+", " ", t.replace("İ", "i").replace("I", "ı").lower()).strip()
-            for t in review_texts
+            for t in latin_reviews
         ]
         probs = _CACHED_ML_MODEL.predict_proba(cleaned)[:, 1]
         avg_prob = float(sum(probs) / len(probs))

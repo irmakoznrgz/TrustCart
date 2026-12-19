@@ -6,6 +6,13 @@ from app.core.database import Base, engine
 from app.models import db_models  # noqa: F401  (registers ORM tables)
 
 Base.metadata.create_all(bind=engine)
+from sqlalchemy import text
+
+with engine.begin() as conn:
+    conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS gtin VARCHAR(32)"))
+    conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS sku VARCHAR(64)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_products_gtin ON products (gtin)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_products_sku ON products (sku)"))
 
 app = FastAPI(title=settings.app_name, version="0.1.0")
 
